@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GIS SYSTEM CLOUD - PRO</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, getDocs, deleteDoc, query, where } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyDZdCAoXdP0QfKJdnxBWzZ5vo4trhzsa74",
+            authDomain: "ausmass-plaene.firebaseapp.com",
+            projectId: "ausmass-plaene",
+            storageBucket: "ausmass-plaene.firebasestorage.app",
+            messagingSenderId: "270413900259",
+            appId: "1:270413900259:web:642158e2858a9ad28058d6"
+        };
+
+        const appId = "ausmass-plaene-app";
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        let currentUser = null;
+        let allProjects = []; // Speicher für Suche/Filter
+        const CHUNK_SIZE = 500000; 
+
+        async function initAuth() {
+            try {
+                await setPersistence(auth, browserLocalPersistence);
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    try { await signInWithCustomToken(auth, __initial_auth_token); } 
+                    catch (e) { await signInAnonymously(auth); }
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (e) {
+                showStatus("AUTH ERROR", "error");
+            }
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                currentUser = user;
+                setupProjectsListener();
+            } else {
+                initAuth();
+            }
+        });
+
+        function showStatus(msg, type = "success") {
+            const status = document.getElementById('status-msg');
+            if (!status) return;
+            status.innerText = msg;
+            const colors = { success: 'bg-blue-600', error: 'bg-red-600', info: 'bg-orange-500' };
+            status.className = `fixed bottom-6 left-1/2 -translate-x-1/2 px-8 py-4 rounded-2xl text-white font-bold shadow-2xl z-[300] transition-all duration-300 uppercase italic text-[10px] tracking-widest ${colors[type] || colors.success}`;
+            status.style.opacity = "1";
+            setTimeout(() => { if(status) status.style.opacity = "0"; }, 3000);
+        }
+
+        // --- PROJEKT CRUD ---
+
+        async function saveToCloud() {
+            if(!currentUser) return;
+            const projId = document.getElementById('projekt_id').value.trim();
+            if(!projId) { showStatus("ID FEHLT!", "error"); return; }
+            
+            const data = {
+                auftragsart: document.querySelector('input[name="art"]:checked')?.value || '',
+                verantwortlicher: document.getElementById('verantwortlicher').value,
+                projekt_id: projId,
+                adresse: document.getElementById('adresse').value,
+                datum: document.getElementById('datum').value,
+                pl_intern: document.getElementById('pl_intern').value,
+                zeichner: document.getElementById('zeichner').value,
+                kunde: document.getElementById('kunde').value,
+                pl_extern: document.getElementById('pl_extern').value,
+                tel_bauleitung: document.getElementById('tel_bauleitung').value,
+                tel_monteur: document.getElementById('tel_monteur').value,
+                mr_status: document.querySelector('input[name="mr"]:checked')?.value || '',
+                etagen: Array.from(document.querySelectorAll('.etage-cb:checked')).map(cb => cb.value),
+                kunde_anvisiert: document.getElementById('kunde_anvisiert').checked,
+                polier_informiert: document.getElementById('polier_informiert').checked,
+                interne_infos: document.getElementById('interne_infos').value,
+                baustellen_protokoll: document.getElementById('baustellen_protokoll').value,
+                lastUpdated: new Date().toISOString()
+            };
+
+            try {
+                await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projekte', projId), data, { merge: true });
+                showStatus("PROJEKT GESPEICHERT");
+            } catch(e) { showStatus("SPEICHERFEHLER", "error"); }
+        }
+
+        async function deleteProject(id) {
+            if(!confirm(`Möchten Sie das Projekt "${id}" und alle zugehörigen Pläne wirklich endgültig löschen?`)) return;
+            
+            showStatus("LÖSCHEN...", "info");
+            try {
+                // 1. Files löschen
+                const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'projekte', id, 'fileData');
+                const qSnap = await getDocs(colRef);
+                const deletePromises = [];
+                qSnap.forEach(d => deletePromises.push(deleteDoc(d.ref)));
+                await Promise.all(deletePromises);
+
+                // 2. Hauptdokument löschen
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projekte', id));
+                showStatus("PROJEKT ENTFERNT");
+            } catch(e) { showStatus("LÖSCHFEHLER", "error"); }
+        }
+
+        // --- ARCHIV LOGIK ---
+
+        function setupProjectsListener() {
+            const q = collection(db, 'artifacts', appId, 'public', 'data', 'projekte');
+            onSnapshot(q, (snap) => {
+                allProjects = [];
+                snap.forEach(d => allProjects.push({ id: d.id, ...d.data() }));
+                renderArchiv();
+            });
+        }
+
+        function renderArchiv(filterText = "") {
+            const list = document.getElementById('archiv-liste');
+            if(!list) return;
+            list.innerHTML = '';
+            
+            const filtered = allProjects.filter(p => 
+                p.id.toLowerCase().includes(filterText.toLowerCase()) || 
+                (p.verantwortlicher || "").toLowerCase().includes(filterText.toLowerCase()) ||
+                (p.kunde || "").toLowerCase().includes(filterText.toLowerCase())
+            );
+
+            if(filtered.length === 0) {
+                list.innerHTML = `<tr><td colspan="4" class="p-10 text-center text-slate-400 italic text-xs uppercase font-black">Keine Projekte gefunden</td></tr>`;
+                return;
+            }
+
+            filtered.forEach(p => {
+                const tr = document.createElement('tr');
+                tr.className = "border-b border-slate-100 hover:bg-slate-50 transition-colors group";
+                tr.innerHTML = `
+                    <td class="p-4">
+                        <div class="flex flex-col">
+                            <span class="font-black text-slate-900 text-xs uppercase italic">${p.id}</span>
+                            <span class="text-[8px] text-slate-400 font-bold uppercase tracking-widest">${p.kunde || 'KEIN KUNDE'}</span>
+                        </div>
+                    </td>
+                    <td class="p-4">
+                        <span class="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-[8px] font-black uppercase tracking-tighter italic">
+                            ${p.verantwortlicher || 'N/A'}
+                        </span>
+                    </td>
+                    <td class="p-4">
+                        <span class="text-[9px] font-bold text-slate-500">${p.lastUpdated ? new Date(p.lastUpdated).toLocaleDateString() : '-'}</span>
+                    </td>
+                    <td class="p-4 text-right space-x-2">
+                        <button onclick="loadProjectData('${p.id}')" class="bg-blue-600 text-white px-3 py-2 rounded-lg text-[9px] font-black uppercase italic shadow-sm hover:bg-blue-700 transition-all">ÖFFNEN</button>
+                        <button onclick="deleteProject('${p.id}')" class="bg-red-50 text-red-400 p-2 rounded-lg text-[9px] hover:bg-red-600 hover:text-white transition-all">🗑️</button>
+                    </td>
+                `;
+                list.appendChild(tr);
+            });
+        }
+
+        // --- FILE HANDLING ---
+
+        async function uploadFile(event) {
+            const file = event.target.files[0];
+            const projId = document.getElementById('projekt_id').value.trim();
+            if(!projId) { showStatus("ID FEHLT!", "error"); event.target.value = ''; return; }
+            if(!file || file.type !== "application/pdf") { showStatus("NUR PDF!", "error"); return; }
+
+            showStatus("UPLOAD...", "info");
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = async () => {
+                const base64 = reader.result;
+                const fileId = crypto.randomUUID();
+                try {
+                    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'projekte', projId);
+                    const snap = await getDoc(docRef);
+                    const currentFiles = snap.exists() ? (snap.data().files || []) : [];
+                    await setDoc(docRef, { files: [...currentFiles, { id: fileId, name: file.name, size: file.size, timestamp: new Date().toISOString() }] }, { merge: true });
+
+                    for (let i = 0, j = 0; i < base64.length; i += CHUNK_SIZE, j++) {
+                        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projekte', projId, 'fileData', `${fileId}_${j}`), { data: base64.substring(i, i + CHUNK_SIZE), fileId, index: j });
+                    }
+                    showStatus("PLAN HOCHGELADEN");
+                    loadProjectData(projId);
+                } catch(e) { showStatus("UPLOAD FEHLER", "error"); }
+                event.target.value = '';
+            };
+        }
+
+        async function loadProjectData(id) {
+            try {
+                const snap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projekte', id));
+                if(snap.exists()) {
+                    const d = snap.data();
+                    document.getElementById('projekt_id').value = d.projekt_id || id;
+                    document.getElementById('adresse').value = d.adresse || '';
+                    document.getElementById('datum').value = d.datum || '';
+                    document.getElementById('pl_intern').value = d.pl_intern || '';
+                    document.getElementById('zeichner').value = d.zeichner || '';
+                    document.getElementById('kunde').value = d.kunde || '';
+                    document.getElementById('pl_extern').value = d.pl_extern || '';
+                    document.getElementById('tel_bauleitung').value = d.tel_bauleitung || '';
+                    document.getElementById('tel_monteur').value = d.tel_monteur || '';
+                    document.getElementById('verantwortlicher').value = d.verantwortlicher || '';
+                    document.getElementById('interne_infos').value = d.interne_infos || '';
+                    document.getElementById('baustellen_protokoll').value = d.baustellen_protokoll || '';
+                    
+                    if(d.auftragsart) {
+                        const artRb = document.querySelector(`input[name="art"][value="${d.auftragsart}"]`);
+                        if(artRb) artRb.checked = true;
+                    }
+                    if(d.mr_status) {
+                        const mrRb = document.querySelector(`input[name="mr"][value="${d.mr_status}"]`);
+                        if(mrRb) mrRb.checked = true;
+                    }
+                    
+                    document.querySelectorAll('.etage-cb').forEach(cb => {
+                        cb.checked = (d.etagen || []).includes(cb.value);
+                        updateEtageStyle(cb);
+                    });
+
+                    document.getElementById('kunde_anvisiert').checked = d.kunde_anvisiert || false;
+                    document.getElementById('polier_informiert').checked = d.polier_informiert || false;
+
+                    renderFileList(d.files || [], id);
+                    closeArchiv();
+                }
+            } catch (e) { showStatus("LADEFEHLER", "error"); }
+        }
+
+        function renderFileList(files, projId) {
+            const list = document.getElementById('file-list');
+            list.innerHTML = '';
+            if(!files || files.length === 0) {
+                list.innerHTML = '<p class="text-slate-500 text-[9px] italic text-center py-4 uppercase font-bold">Keine Pläne verfügbar</p>';
+                return;
+            }
+            files.forEach(f => {
+                const div = document.createElement('div');
+                div.className = "flex items-center justify-between p-3 bg-white/5 rounded-xl border border-white/10 mb-2 hover:bg-white/10 transition-colors";
+                div.innerHTML = `
+                    <div class="flex items-center gap-3 cursor-pointer overflow-hidden flex-1" onclick="downloadFile('${f.id}', '${f.name}', '${projId}')">
+                        <span class="text-lg">📄</span>
+                        <div class="flex flex-col overflow-hidden">
+                            <span class="text-[9px] font-black uppercase text-white truncate">${f.name}</span>
+                            <span class="text-[7px] text-blue-400 font-bold uppercase tracking-widest">${(f.size/1024/1024).toFixed(2)} MB</span>
+                        </div>
+                    </div>
+                    <button onclick="deleteSingleFile('${f.id}', '${projId}')" class="ml-4 p-2 text-red-400 hover:text-red-600">🗑️</button>
+                `;
+                list.appendChild(div);
+            });
+        }
+
+        async function deleteSingleFile(fileId, projId) {
+            if(!confirm("Plan löschen?")) return;
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'projekte', projId);
+                const snap = await getDoc(docRef);
+                const updatedFiles = (snap.data().files || []).filter(f => f.id !== fileId);
+                await updateDoc(docRef, { files: updatedFiles });
+                showStatus("DATEI GELÖSCHT");
+                loadProjectData(projId);
+            } catch(e) { showStatus("FEHLER", "error"); }
+        }
+
+        async function downloadFile(fileId, fileName, projId) {
+            showStatus("LADE...", "info");
+            try {
+                const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'projekte', projId, 'fileData');
+                const snap = await getDocs(colRef);
+                const chunks = [];
+                snap.forEach(d => { if(d.data().fileId === fileId) chunks.push(d.data()); });
+                chunks.sort((a,b) => a.index - b.index);
+                const a = document.createElement('a');
+                a.href = chunks.map(c => c.data).join(''); a.download = fileName;
+                document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                showStatus("FERTIG");
+            } catch(e) { showStatus("DOWNLOAD FEHLER", "error"); }
+        }
+
+        function updateEtageStyle(cb) {
+            const label = cb.closest('label');
+            if(cb.checked) {
+                label.classList.add('bg-blue-600', 'text-white', 'border-blue-600');
+                label.classList.remove('bg-white', 'text-slate-900', 'border-slate-200');
+            } else {
+                label.classList.remove('bg-blue-600', 'text-white', 'border-blue-600');
+                label.classList.add('bg-white', 'text-slate-900', 'border-slate-200');
+            }
+        }
+
+        // Global Exports
+        window.saveToCloud = saveToCloud;
+        window.deleteProject = deleteProject;
+        window.uploadFile = uploadFile;
+        window.downloadFile = downloadFile;
+        window.deleteSingleFile = deleteSingleFile;
+        window.updateEtageStyle = updateEtageStyle;
+        window.loadProjectData = loadProjectData;
+        window.renderArchiv = renderArchiv;
+        window.openArchiv = () => { document.getElementById('archiv-modal').classList.remove('hidden'); renderArchiv(); };
+        window.closeArchiv = () => document.getElementById('archiv-modal').classList.add('hidden');
+
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f1f5f9; color: #0f172a; }
+        .input-line { @apply border-b border-slate-200 outline-none focus:border-blue-600 py-1 transition-colors bg-transparent; }
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+        @media print { .no-print { display: none !important; } .print-area { box-shadow: none !important; margin: 0; border: none !important; } }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+
+    <div id="status-msg" class="fixed opacity-0 pointer-events-none transition-all duration-300"></div>
+
+    <!-- MODERNERES ARCHIV -->
+    <div id="archiv-modal" class="fixed inset-0 bg-slate-900/80 backdrop-blur-md z-[200] hidden flex items-center justify-center p-4 no-print">
+        <div class="bg-white w-full max-w-4xl rounded-[2.5rem] shadow-2xl overflow-hidden animate-in fade-in slide-in-from-bottom-8 duration-300">
+            <div class="p-8 bg-slate-900 text-white flex justify-between items-center">
+                <div>
+                    <h3 class="font-black uppercase tracking-tighter italic text-blue-400 text-xl">PROJEKT MANAGER</h3>
+                    <p class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">Alle gespeicherten Cloud-Objekte</p>
+                </div>
+                <button onclick="closeArchiv()" class="bg-white/10 w-12 h-12 rounded-full flex items-center justify-center hover:bg-white/20 transition-all text-2xl font-black">&times;</button>
+            </div>
+            
+            <div class="p-6 border-b border-slate-100 bg-slate-50 flex gap-4">
+                <div class="flex-1 relative">
+                    <span class="absolute left-4 top-1/2 -translate-y-1/2 opacity-30">🔍</span>
+                    <input type="text" oninput="renderArchiv(this.value)" placeholder="PROJEKT, KUNDE ODER VERANTWORTLICHER SUCHEN..." class="w-full bg-white border border-slate-200 rounded-2xl py-4 pl-12 pr-4 text-xs font-black uppercase italic outline-none focus:border-blue-600 transition-all">
+                </div>
+            </div>
+
+            <div class="overflow-x-auto max-h-[60vh] custom-scrollbar">
+                <table class="w-full text-left border-collapse">
+                    <thead class="sticky top-0 bg-white shadow-sm z-10">
+                        <tr class="text-[9px] font-black uppercase text-slate-400 tracking-widest italic border-b border-slate-100">
+                            <th class="p-4 pl-8">Projekt / Kunde</th>
+                            <th class="p-4">Zuständig</th>
+                            <th class="p-4">Zuletzt Geändert</th>
+                            <th class="p-4 pr-8 text-right">Aktion</th>
+                        </tr>
+                    </thead>
+                    <tbody id="archiv-liste" class="text-sm">
+                        <!-- Content via JS -->
+                    </tbody>
+                </table>
+            </div>
+            <div class="p-6 bg-slate-50 text-center border-t border-slate-100">
+                <p class="text-[9px] font-black text-slate-400 uppercase italic">Tipp: Gelöschte Projekte können nicht wiederhergestellt werden.</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- MAIN APP -->
+    <div class="max-w-5xl mx-auto space-y-8">
+        
+        <header class="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 no-print">
+            <div>
+                <h1 class="text-3xl font-black italic uppercase tracking-tighter text-blue-900 leading-none">GIS <span class="text-blue-500">CLOUD</span></h1>
+                <p class="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-1">Management & Dokumentation</p>
+            </div>
+            <div class="flex gap-3">
+                <button onclick="openArchiv()" class="bg-slate-900 text-white px-8 py-4 rounded-2xl shadow-xl text-[10px] font-black uppercase italic hover:bg-blue-600 transition-all flex items-center gap-3">
+                    <span class="text-lg">📂</span> PROJEKT-MANAGER
+                </button>
+            </div>
+        </header>
+
+        <div class="bg-white rounded-[3rem] shadow-2xl border border-slate-100 overflow-hidden print-area">
+            <!-- Header Info -->
+            <div class="grid grid-cols-1 md:grid-cols-12 border-b border-slate-50">
+                <div class="md:col-span-8 p-10 border-r border-slate-50">
+                    <span class="text-[9px] font-black text-slate-400 uppercase tracking-[0.2em] mb-4 block italic">AUFTRAGS-STATUS</span>
+                    <div class="flex flex-wrap gap-8">
+                        <label class="flex items-center gap-3 cursor-pointer group">
+                            <input type="radio" name="art" value="Ausmessen" class="w-6 h-6 accent-blue-600">
+                            <span class="text-sm font-black uppercase text-slate-700 group-hover:text-blue-600 italic">Ausmessen</span>
+                        </label>
+                        <label class="flex items-center gap-3 cursor-pointer group">
+                            <input type="radio" name="art" value="Service" class="w-6 h-6 accent-blue-600">
+                            <span class="text-sm font-black uppercase text-slate-700 group-hover:text-blue-600 italic">Service</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="md:col-span-4 p-10 bg-blue-50/40">
+                    <span class="text-[9px] font-black text-blue-500 uppercase tracking-[0.2em] mb-2 block italic">VERANTWORTLICHER</span>
+                    <input type="text" id="verantwortlicher" class="w-full bg-transparent border-b-2 border-blue-100 outline-none focus:border-blue-600 py-1 font-black text-blue-900 uppercase text-base italic" placeholder="NAME">
+                </div>
+            </div>
+
+            <div class="p-10 space-y-16">
+                <!-- 1. Projektdaten -->
+                <section>
+                    <div class="flex items-center gap-4 mb-10">
+                        <div class="w-12 h-12 bg-blue-900 rounded-2xl flex items-center justify-center text-white font-black italic shadow-lg shadow-blue-200">01</div>
+                        <h2 class="text-xl font-black uppercase italic tracking-tighter">PROJEKTSTAMM</h2>
+                    </div>
+                    <div class="space-y-10">
+                        <div class="bg-slate-50 p-8 rounded-[2.5rem] border border-slate-100 shadow-inner">
+                            <label class="text-[8px] font-black text-slate-400 uppercase tracking-widest block mb-2 italic">OBJEKTBEZEICHNUNG / CLOUD-ID</label>
+                            <input type="text" id="projekt_id" class="w-full bg-transparent border-none outline-none font-black text-2xl text-slate-900 uppercase italic placeholder:text-slate-200" placeholder="Z.B. PROJEKT-MÜLLER-2024">
+                        </div>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-x-16 gap-y-8">
+                            <div class="space-y-8">
+                                <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Adresse / Einsatzort</label><input type="text" id="adresse" class="input-line text-sm font-bold uppercase italic"></div>
+                                <div class="grid grid-cols-2 gap-6">
+                                    <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">PL Intern</label><input type="text" id="pl_intern" class="input-line text-sm font-bold uppercase italic"></div>
+                                    <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Zeichner</label><input type="text" id="zeichner" class="input-line text-sm font-bold uppercase italic"></div>
+                                </div>
+                                <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Tel. Bauleitung</label><input type="text" id="tel_bauleitung" class="input-line text-sm font-bold uppercase italic"></div>
+                            </div>
+                            <div class="space-y-8">
+                                <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Datum & Zeit</label><input type="datetime-local" id="datum" class="input-line text-sm font-bold"></div>
+                                <div class="grid grid-cols-2 gap-6">
+                                    <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Kunde</label><input type="text" id="kunde" class="input-line text-sm font-bold uppercase italic"></div>
+                                    <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">PL Extern</label><input type="text" id="pl_extern" class="input-line text-sm font-bold uppercase italic"></div>
+                                </div>
+                                <div class="flex flex-col"><label class="text-[9px] font-black text-slate-300 uppercase italic tracking-widest">Tel. Monteur</label><input type="text" id="tel_monteur" class="input-line text-sm font-bold uppercase italic"></div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- 2. & 3. Sektionen -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-16 border-t border-slate-50 pt-16">
+                    <section>
+                        <div class="flex items-center gap-4 mb-8">
+                            <div class="w-10 h-10 bg-slate-900 rounded-xl flex items-center justify-center text-white font-black text-sm italic shadow-lg">02</div>
+                            <h2 class="text-base font-black uppercase italic tracking-tighter">METERRISS STATUS</h2>
+                        </div>
+                        <div class="space-y-3">
+                            <label class="flex items-center justify-between p-5 border border-slate-200 rounded-[1.5rem] cursor-pointer hover:bg-blue-50 transition shadow-sm group">
+                                <span class="text-[10px] font-black uppercase italic group-hover:text-blue-600 transition-colors">MR PLAQUETTE</span>
+                                <input type="radio" name="mr" value="MR Plaquette" class="w-6 h-6 accent-blue-600">
+                            </label>
+                            <label class="flex items-center justify-between p-5 border border-slate-200 rounded-[1.5rem] cursor-pointer hover:bg-blue-50 transition shadow-sm group">
+                                <span class="text-[10px] font-black uppercase italic group-hover:text-blue-600 transition-colors">MR BLEISTIFT</span>
+                                <input type="radio" name="mr" value="MR Bleistift" class="w-6 h-6 accent-blue-600">
+                            </label>
+                            <label class="flex items-center justify-between p-5 border border-red-100 bg-red-50/20 rounded-[1.5rem] cursor-pointer hover:bg-red-50 transition shadow-sm group">
+                                <span class="text-[10px] font-black uppercase italic text-red-600">KEIN METERRISS</span>
+                                <input type="radio" name="mr" value="Kein Meterriss" class="w-6 h-6 accent-red-600">
+                            </label>
+                        </div>
+                    </section>
+                    <section>
+                        <div class="flex items-center gap-4 mb-8">
+                            <div class="w-10 h-10 bg-slate-900 rounded-xl flex items-center justify-center text-white font-black text-sm italic shadow-lg">03</div>
+                            <h2 class="text-base font-black uppercase italic tracking-tighter">OBJEKT ETAGEN</h2>
+                        </div>
+                        <div class="grid grid-cols-4 gap-3 mb-8 italic">
+                            <!-- Etagen Checkboxes -->
+                            <script>
+                                const etagen = ["UG", "EG", "1.OG", "2.OG", "3.OG", "4.OG", "5.OG", "6.OG", "7.OG", "8.OG", "9.OG", "10.OG"];
+                                etagen.forEach(e => {
+                                    document.write(`
+                                        <label class="etage-label border border-slate-200 rounded-2xl py-4 text-center cursor-pointer text-[10px] font-black transition-all hover:border-blue-300">
+                                            <input type="checkbox" value="${e}" class="hidden etage-cb" onchange="updateEtageStyle(this)"> ${e}
+                                        </label>
+                                    `);
+                                });
+                            </script>
+                        </div>
+                        <div class="space-y-4 px-2">
+                            <label class="flex items-center gap-4 text-xs font-black text-slate-700 cursor-pointer uppercase italic">
+                                <input type="checkbox" id="kunde_anvisiert" class="w-5 h-5 rounded-lg accent-blue-900"> Kunde anvisiert
+                            </label>
+                            <label class="flex items-center gap-4 text-xs font-black text-slate-700 cursor-pointer uppercase italic">
+                                <input type="checkbox" id="polier_informiert" class="w-5 h-5 rounded-lg accent-blue-900"> Polier informiert
+                            </label>
+                        </div>
+                    </section>
+                </div>
+
+                <!-- 4. Textfelder -->
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-10 border-t border-slate-50 pt-16">
+                    <div class="bg-blue-900 text-white p-10 rounded-[3rem] shadow-2xl space-y-6">
+                        <div class="flex items-center gap-3"><span class="text-2xl">⚠️</span><h3 class="text-xs font-black uppercase tracking-widest italic text-blue-300">BÜRO INFOS</h3></div>
+                        <textarea id="interne_infos" rows="5" class="w-full bg-white/5 border-none outline-none text-sm font-bold p-6 rounded-[2rem] placeholder:text-blue-700 italic uppercase" placeholder="INTERNE ANWEISUNGEN..."></textarea>
+                    </div>
+                    <div class="bg-slate-800 text-white p-10 rounded-[3rem] shadow-2xl space-y-6">
+                        <div class="flex items-center gap-3"><span class="text-2xl">📝</span><h3 class="text-xs font-black uppercase tracking-widest italic text-slate-400">BAUSTELLEN-PROTOKOLL</h3></div>
+                        <textarea id="baustellen_protokoll" rows="5" class="w-full bg-white/5 border-none outline-none text-sm font-bold p-6 rounded-[2rem] placeholder:text-slate-600 italic uppercase" placeholder="ERGEBNISSE & NOTIZEN..."></textarea>
+                    </div>
+                </div>
+
+                <!-- 5. Cloud Upload -->
+                <section class="no-print pt-10 border-t border-slate-50">
+                    <div class="bg-slate-900 rounded-[3.5rem] p-12 shadow-2xl relative overflow-hidden group">
+                        <div class="absolute top-0 right-0 p-10 opacity-10 text-8xl grayscale select-none group-hover:rotate-12 transition-transform duration-1000">☁️</div>
+                        <div class="relative z-10 grid grid-cols-1 lg:grid-cols-5 gap-12 items-start">
+                            <div class="lg:col-span-2 space-y-6">
+                                <h3 class="text-blue-400 font-black italic uppercase tracking-tighter text-3xl">PLAN CLOUD</h3>
+                                <p class="text-[10px] text-slate-400 font-bold uppercase tracking-widest leading-relaxed italic">Sichere Speicherung von PDF-Bauplänen direkt am Projekt-Objekt.</p>
+                                <div class="relative mt-8">
+                                    <input type="file" id="pdf_upload" onchange="uploadFile(event)" accept="application/pdf" class="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10">
+                                    <div class="border-2 border-dashed border-slate-700 rounded-[2.5rem] p-12 text-center bg-white/5 hover:bg-white/10 transition-all border-blue-500/30">
+                                        <span class="text-5xl block mb-4">📤</span>
+                                        <span class="text-[11px] font-black text-white uppercase italic tracking-widest">NEUER PLAN HOCHLADEN</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="lg:col-span-3">
+                                <div id="file-list" class="space-y-4 max-h-80 overflow-y-auto custom-scrollbar pr-4">
+                                    <p class="text-slate-700 text-[11px] font-black uppercase italic text-center py-20 opacity-30">KEINE DATEIEN VERKNÜPFT</p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <footer class="flex flex-col md:flex-row gap-6 no-print pb-20">
+            <button onclick="saveToCloud()" class="flex-[3] bg-blue-600 text-white font-black py-8 rounded-[2rem] shadow-2xl shadow-blue-400/30 hover:bg-blue-700 active:scale-[0.98] transition-all uppercase tracking-[0.4em] text-base italic flex items-center justify-center gap-6 group">
+                <span class="text-2xl group-hover:scale-150 transition-transform">💾</span> AKTUALISIEREN & SPEICHERN
+            </button>
+            <button onclick="window.print()" class="flex-1 bg-white border-2 border-slate-200 text-slate-800 px-10 font-black rounded-[2rem] hover:bg-slate-50 transition-all uppercase text-xs tracking-widest italic flex items-center justify-center gap-3">
+                🖨️ DRUCK / EXPORT
+            </button>
+        </footer>
+    </div>
+</body>
+</html>
